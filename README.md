@@ -14,8 +14,14 @@ Current helpers included:
 - `falling_factorial`
 - `beta_cdf_f64`
 - `kld_f64`
+- `llm_call`, an OpenAI-compatible chat-completions helper
 - `count-fast`, an installable streaming sink for counting complete support
   assignments without retaining every matched binding
+
+`llm_call` takes an API URL, API key, model name, and a pair of system and
+user prompts: `(llm_call <api-url> <api-key> <model> (<base-prompt> <specific-prompt>))`.
+It returns the response's assistant text as an expression of symbols, each
+under 64 bytes, because MORK symbols have a 63-byte limit.
 
 Tuple/list helpers such as `length`, `car`, `cdr`, `cons`, and `decons`
 are intentionally not implemented here anymore. They are provided by

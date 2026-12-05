@@ -86,6 +86,20 @@ fi
 
 bash "$FAST_COUNT_INSTALLER" "$MORK_DIR"
 
+# llm_call (added to helper_ext.rs) needs a blocking HTTP client that
+# isn't already a MORK kernel dependency. Ensure it's declared exactly
+# once, right under the [dependencies] table, so a clean build doesn't
+# fail on a missing crate.
+KERNEL_CARGO_TOML="$MORK_DIR/kernel/Cargo.toml"
+if [[ ! -f "$KERNEL_CARGO_TOML" ]]; then
+  echo "ERROR: expected file missing: $KERNEL_CARGO_TOML" >&2
+  exit 1
+fi
+if ! grep -q '^ureq = ' "$KERNEL_CARGO_TOML"; then
+  echo "Adding ureq dependency for llm_call ..."
+  perl -0pi -e 's/\[dependencies\]\n/[dependencies]\nureq = "2.10"\n/' "$KERNEL_CARGO_TOML"
+fi
+
 echo "Building MORK ..."
 (
   cd "$MORK_DIR/kernel"

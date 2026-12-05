@@ -4,6 +4,7 @@ use mork_expr::{item_byte, Expr, ExprEnv, ExprZipper, SourceItem};
 use crate::sinks::{Sink, WriteResource, WriteResourceRequest};
 use pathmap::zipper::{WriteZipperTracked, ZipperAbsolutePath, ZipperMoving, ZipperWriting};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 fn expr_span(e: Expr) -> &'static [u8] {
     unsafe { e.span().as_ref().unwrap() }
@@ -1066,7 +1067,375 @@ impl Sink for FastCountSink {
     }
 }
 
+// --- llm_call ---------------------------------------------------------
+//
+// (llm_call <api-url> <api-key> <model> (<base-prompt> <specific-prompt>))
+//
+// Makes a single blocking HTTP POST to an OpenAI-compatible chat
+// completions endpoint (api-url is the full endpoint, e.g.
+// "https://api.openai.com/v1/chat/completions") and returns the model's
+// reply text as an expression of symbols, each under 64 bytes. <base-prompt> is sent as the system message
+// and <specific-prompt> as the user message, mirroring how
+// hyperon-miner's llm/prompts.py splits a fixed system prompt from the
+// per-request text.
+//
+// Unlike every other helper in this file, this one performs network
+// I/O and can take real wall-clock time - see LLM_CALL_TIMEOUT below,
+// and the registration note on FuncType::Pure further down.
+
+const LLM_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn llm_call_args(expr: &mut ExprSource) -> Result<(Expr, Expr, Expr, Expr, Expr), EvalError> {
+    let items = expr.consume_head_check(b"llm_call")?;
+    if items != 4 {
+        return Err(EvalError::from(
+            "llm_call takes four arguments: api-url, api-key, model, (base-prompt specific-prompt)",
+        ));
+    }
+
+    let api_url = expr.consume::<Expr>()?;
+    let api_key = expr.consume::<Expr>()?;
+    let model = expr.consume::<Expr>()?;
+    let prompts = expr.consume::<Expr>()?;
+    let prompt_items = tuple_items(prompts)?;
+    if prompt_items.len() != 2 {
+        return Err(EvalError::from(
+            "llm_call's fourth argument must be a (base-prompt specific-prompt) pair",
+        ));
+    }
+
+    Ok((api_url, api_key, model, prompt_items[0], prompt_items[1]))
+}
+
+fn llm_call_text(e: Expr, invalid_utf8: &'static str) -> Result<&'static str, EvalError> {
+    let bytes = expr_symbol_bytes(e)?;
+    let bytes = if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        &bytes[1..bytes.len() - 1]
+    } else {
+        bytes
+    };
+    std::str::from_utf8(bytes).map_err(|_| EvalError::from(invalid_utf8))
+}
+
+fn append_llm_prompt_expr(e: Expr, output: &mut String) -> Result<(), EvalError> {
+    unsafe {
+        match mork_expr::byte_item(*e.ptr) {
+            Tag::SymbolSize(size) => {
+                let bytes = std::slice::from_raw_parts(e.ptr.add(1), size as usize);
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| EvalError::from("llm_call: prompt is not valid UTF-8"))?;
+                if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+                    output.push_str(&text[1..text.len() - 1]);
+                } else {
+                    output.push_str(text);
+                }
+            }
+            Tag::Arity(arity) => {
+                if arity != 1 {
+                    output.push('(');
+                }
+                let mut offset = 1usize;
+                for index in 0..arity {
+                    if index > 0 {
+                        output.push(' ');
+                    }
+                    let child = Expr { ptr: e.ptr.add(offset) };
+                    append_llm_prompt_expr(child, output)?;
+                    offset += expr_span(child).len();
+                }
+                if arity != 1 {
+                    output.push(')');
+                }
+            }
+            Tag::NewVar | Tag::VarRef(_) => {
+                return Err(EvalError::from("llm_call: prompt cannot contain variables"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn llm_call_prompt_text(e: Expr) -> Result<String, EvalError> {
+    let mut output = String::new();
+    append_llm_prompt_expr(e, &mut output)?;
+    Ok(output)
+}
+
+fn escape_json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+// Minimal, dependency-free extraction of the first top-level `"field":
+// "value"` pair from a JSON response - this only needs to pull
+// choices[0].message.content back out, not parse arbitrary JSON.
+fn extract_json_string_field(json: &str, field: &str) -> Result<String, EvalError> {
+    let marker = format!("\"{}\"", field);
+    let start = json
+        .find(&marker)
+        .ok_or_else(|| EvalError::from("llm_call: response JSON did not contain the expected field"))?;
+    let after_key = &json[start + marker.len()..];
+    let colon = after_key
+        .find(':')
+        .ok_or_else(|| EvalError::from("llm_call: malformed response JSON"))?;
+    let after_colon = after_key[colon + 1..].trim_start();
+    let quote = after_colon
+        .find('"')
+        .ok_or_else(|| EvalError::from("llm_call: malformed response JSON"))?;
+    let rest = &after_colon[quote + 1..];
+
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => value.push('\n'),
+                Some('t') => value.push('\t'),
+                Some('r') => value.push('\r'),
+                Some('"') => value.push('"'),
+                Some('\\') => value.push('\\'),
+                Some(other) => value.push(other),
+                None => break,
+            },
+            '"' => break,
+            other => value.push(other),
+        }
+    }
+
+    Ok(value)
+}
+
+fn write_llm_response(sink: &mut ExprSink, response: &str) -> Result<(), EvalError> {
+    let bytes = response.as_bytes();
+    if bytes.is_empty() {
+        return Err(EvalError::from("llm_call: response content is empty"));
+    }
+
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = (start + 63).min(bytes.len());
+        while !response.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(&bytes[start..end]);
+        start = end;
+    }
+
+    if chunks.len() > 63 {
+        return Err(EvalError::from(
+            "llm_call: response exceeds MORK expression capacity",
+        ));
+    }
+
+    sink.write(SourceItem::Tag(Tag::Arity(chunks.len() as u8)))?;
+    for chunk in chunks {
+        sink.write(SourceItem::Symbol(chunk))?;
+    }
+    Ok(())
+}
+
+fn append_llm_response_expr(e: Expr, output: &mut String) -> Result<(), EvalError> {
+    unsafe {
+        match mork_expr::byte_item(*e.ptr) {
+            Tag::SymbolSize(size) => {
+                let bytes = std::slice::from_raw_parts(e.ptr.add(1), size as usize);
+                output.push_str(
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| EvalError::from("input config response is not valid UTF-8"))?,
+                );
+            }
+            Tag::Arity(arity) => {
+                let mut offset = 1usize;
+                for _ in 0..arity {
+                    let child = Expr { ptr: e.ptr.add(offset) };
+                    append_llm_response_expr(child, output)?;
+                    offset += expr_span(child).len();
+                }
+            }
+            Tag::NewVar | Tag::VarRef(_) => {
+                return Err(EvalError::from("input config response cannot contain variables"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_input_config(response: &str) -> Result<Vec<(String, String)>, EvalError> {
+    const FIELDS: [&str; 7] = [
+        "DB",
+        "DB-SIZE",
+        "NORMALIZATION",
+        "MIN-SUPPORT",
+        "MAX-SIZE",
+        "SUPPORT-MODE",
+        "SURP-MODE",
+    ];
+
+    let response = response
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut response = response.trim();
+    if response.starts_with("((") && response.ends_with("))") {
+        response = &response[1..response.len() - 1];
+    }
+
+    let bytes = response.as_bytes();
+    let mut offset = 0usize;
+    let mut facts = Vec::with_capacity(FIELDS.len());
+    while offset < bytes.len() {
+        while offset < bytes.len() && bytes[offset].is_ascii_whitespace() {
+            offset += 1;
+        }
+        if offset == bytes.len() {
+            break;
+        }
+        if bytes[offset] != b'(' {
+            return Err(EvalError::from("input config must contain only parenthesized facts"));
+        }
+        offset += 1;
+        let start = offset;
+        while offset < bytes.len() && bytes[offset] != b')' {
+            if bytes[offset] == b'(' {
+                return Err(EvalError::from("input config facts cannot be nested"));
+            }
+            offset += 1;
+        }
+        if offset == bytes.len() {
+            return Err(EvalError::from("input config contains an unclosed fact"));
+        }
+
+        let atoms: Vec<_> = response[start..offset].split_whitespace().collect();
+        offset += 1;
+        if atoms.len() != 3 || atoms[0] != "INPUT" {
+            return Err(EvalError::from("each input config fact must have exactly three atoms"));
+        }
+        let expected = FIELDS
+            .get(facts.len())
+            .ok_or_else(|| EvalError::from("input config must contain exactly seven facts"))?;
+        if atoms[1] != *expected {
+            return Err(EvalError::from("input config fields are missing, invalid, or out of order"));
+        }
+        let value = atoms[2];
+        let valid_atom = !value.is_empty()
+            && value.len() < 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        let valid_value = match *expected {
+            "DB" | "SUPPORT-MODE" | "SURP-MODE" => valid_atom,
+            "DB-SIZE" => value.parse::<u64>().is_ok_and(|n| n > 0),
+            "NORMALIZATION" => matches!(value, "TRUE" | "FALSE"),
+            "MIN-SUPPORT" | "MAX-SIZE" => value.parse::<u64>().is_ok(),
+            _ => false,
+        };
+        if !valid_value {
+            return Err(EvalError::from("input config contains an invalid field value"));
+        }
+        facts.push((atoms[1].to_owned(), value.to_owned()));
+    }
+
+    if facts.len() != FIELDS.len() {
+        return Err(EvalError::from("input config must contain exactly seven facts"));
+    }
+    Ok(facts)
+}
+
+pub extern "C" fn validate_input_config(
+    expr: *mut ExprSource,
+    sink: *mut ExprSink,
+) -> Result<(), EvalError> {
+    let expr = unsafe { &mut *expr };
+    let sink = unsafe { &mut *sink };
+    let response_expr = consume_named_expr_1(expr, b"validate-input-config")?;
+    let mut response = String::new();
+    append_llm_response_expr(response_expr, &mut response)?;
+    let facts = parse_input_config(&response)?;
+
+    sink.write(SourceItem::Tag(Tag::Arity(facts.len() as u8)))?;
+    for (field, value) in facts {
+        sink.write(SourceItem::Tag(Tag::Arity(3)))?;
+        sink.write(SourceItem::Symbol(b"INPUT"))?;
+        sink.write(SourceItem::Symbol(field.as_bytes()))?;
+        sink.write(SourceItem::Symbol(value.as_bytes()))?;
+    }
+    Ok(())
+}
+
+pub extern "C" fn llm_call(expr: *mut ExprSource, sink: *mut ExprSink) -> Result<(), EvalError> {
+    let expr = unsafe { &mut *expr };
+    let sink = unsafe { &mut *sink };
+
+    let (api_url_e, api_key_e, model_e, base_prompt_e, specific_prompt_e) = llm_call_args(expr)?;
+
+    let api_url = llm_call_text(api_url_e, "llm_call: api-url is not valid UTF-8")?;
+    let api_key = llm_call_text(api_key_e, "llm_call: api-key is not valid UTF-8")?;
+    let model = llm_call_text(model_e, "llm_call: model is not valid UTF-8")?;
+    if model.is_empty() {
+        return Err(EvalError::from("llm_call: model must not be empty"));
+    }
+    let base_prompt = llm_call_prompt_text(base_prompt_e)?;
+    let specific_prompt = llm_call_prompt_text(specific_prompt_e)?;
+
+    let body = format!(
+        "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"temperature\":0}}",
+        escape_json_string(model),
+        escape_json_string(&base_prompt),
+        escape_json_string(&specific_prompt),
+    );
+
+    let response = ureq::post(api_url)
+        .set("Authorization", &format!("Bearer {}", api_key))
+        .set("Content-Type", "application/json")
+        .timeout(LLM_CALL_TIMEOUT)
+        .send_string(&body)
+        .map_err(|error| match error {
+            ureq::Error::Status(status, response) => {
+                let response_body = response.into_string().unwrap_or_default();
+                let detail: String = response_body.chars().take(1024).collect();
+                log::error!(target: "llm_call", "HTTP {status}: {detail}");
+                EvalError::from("llm_call: HTTP request failed (see llm_call log)")
+            }
+            ureq::Error::Transport(error) => {
+                log::error!(target: "llm_call", "transport error: {error}");
+                EvalError::from("llm_call: transport failure (see llm_call log)")
+            }
+        })?;
+
+    let response_text = response
+        .into_string()
+        .map_err(|_| EvalError::from("llm_call: could not read response body as UTF-8"))?;
+
+    let content = extract_json_string_field(&response_text, "content")?;
+    write_llm_response(sink, &content)
+}
+
 pub fn register(scope: &mut EvalScope) {
+    // NOTE: every other function registered below is FuncType::Pure in the
+    // literal sense - deterministic, in-memory, no side effects. llm_call is
+    // none of those things: it's slow, it can fail, and the same prompt can
+    // return a different answer twice. It's tagged Pure here only because
+    // that's the only FuncType this crate's `eval` dependency currently
+    // exposes to helper_ext.rs. Before relying on this in a production run,
+    // check whether `eval::FuncType` has (or should gain) a variant for
+    // functions with side effects, in case the engine ever caches or
+    // reorders Pure-tagged calls on the assumption they're deterministic.
+    scope.add_func("llm_call", llm_call, FuncType::Pure);
+    scope.add_func("validate-input-config", validate_input_config, FuncType::Pure);
     scope.add_func("partitions", partitions, FuncType::Pure);
     scope.add_func("is_var", is_var, FuncType::Pure);
     scope.add_func("is_exp", is_exp, FuncType::Pure);
