@@ -16,6 +16,8 @@ Current helpers included:
 - `kld_f64`
 - `count-fast`, an installable streaming sink for counting complete support
   assignments without retaining every matched binding
+- `count-min`, a sink that answers whether at least N distinct matches exist,
+  and can stop the query as soon as they do
 
 Tuple/list helpers such as `length`, `car`, `cdr`, `cons`, and `decons`
 are intentionally not implemented here anymore. They are provided by
@@ -59,6 +61,32 @@ KLD usage over two CDF tuples:
     (kld_f64 (' (0.5 1.0)) (' (0.5 1.0)))))
 ```
 
+
+## `count-min`: threshold support check
+
+```lisp
+(count-min <N> <output> <result> <source>)
+```
+
+`<result>`, a variable that appears in `<output>`, becomes `true` if at least
+`N` distinct values of `<source>` match, otherwise `false`.
+
+The query stops early only when `<output>` has no variable other than
+`<result>` at the time the exec runs, and every sink of that exec is a
+`count-min` that has reached its threshold. To get that for many candidates,
+spawn one exec per candidate:
+
+```lisp
+(exec 0
+  (, (node $n))
+  (, (exec 1
+       (, (edge $n $v))
+       (O (count-min 2 (frequent $n $ok) $ok $v)))))
+```
+
+Otherwise matches are grouped by output, as with `count`, and every match is
+visited. In that case a group with no matches produces no result, and the sink
+is somewhat slower than `count`.
 
 ## What this package does
 
