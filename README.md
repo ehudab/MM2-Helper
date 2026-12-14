@@ -88,6 +88,18 @@ Otherwise matches are grouped by output, as with `count`, and every match is
 visited. In that case a group with no matches produces no result, and the sink
 is somewhat slower than `count`.
 
+### Measured
+
+500,000 matching facts, one output, on Intel(R) Core(TM) i3-10110U CPU @ 2.10GHz with 7.6 GiB RAM, MORK `45bdb9a`:
+
+| Case | Time | Unifications |
+|---|---|---|
+| `count` | about 400 ms | 500,001 |
+| `count-min`, threshold 10 (reached) | under 1 ms | 10 |
+| `count-min`, threshold 500,001 (never reached) | about 485 ms | 500,000 |
+
+Peak memory was about 77 MB for both `count` and the unreached case.
+
 ## What this package does
 
 This package applies a small patch to a MORK checkout:
